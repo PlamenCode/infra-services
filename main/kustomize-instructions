@@ -1,0 +1,590 @@
+# Kustomize instructions for infra-services/main
+
+Restored on 24 October 2026. This is a guide, not a Kubernetes manifest.
+
+CURRENT CHECKOUT: `main/kustomization.yaml` already exists and lists the 32
+workload YAML files. Do not replace it just because this guide includes its
+contents. If you already completed the migration, start with the build and
+verification steps, then use the everyday workflow in section 10. The initial
+migration steps are retained for someone setting up a fresh checkout or cluster.
+The existence of the file locally does not prove that Argo CD has synced it.
+
+Paste only command blocks into a terminal. Paste YAML blocks into the exact
+file identified immediately before the block. Do not paste this entire guide.
+
+## 1. What Kustomize does
+
+Your Deployment files tell Kubernetes how to run applications. A Deployment
+creates and maintains Pods. A Service provides a stable internal address for
+the matching Pods. A PersistentVolumeClaim (PVC) requests persistent storage.
+
+Kustomize reads `kustomization.yaml`, loads the resource files listed inside it,
+and produces ordinary Kubernetes YAML. It can also apply patches or image
+overrides later. It does not build container images, supply database contents,
+or install another controller in the cluster.
+
+The initial configuration here only collects existing resources. Their names,
+namespaces, image tags, selectors, ports, credentials references and volumes
+should be identical before and after rendering.
+
+There are two different things named `main`:
+
+- The Git branch `main` is the version Argo CD follows.
+- The repository folder `main/` contains the workload manifests.
+
+From the repository root, use `./main` or PowerShell's `.\main`. `/main` is an
+absolute filesystem path, not this repository-relative folder.
+
+## 2. Will Argo CD continue working?
+
+Yes, when the live Application is configured to allow Kustomize rendering.
+The checked-in `argocd/argocd-application.yml` defines:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: infra-services
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/plamencode/infra-services.git
+    targetRevision: main
+    path: main
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: default
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+```
+
+You do not need to paste that into another file. It explains the existing
+Application. Verify the live object too, because it might differ from Git.
+
+- `repoURL`: where Argo obtains the repository.
+- `targetRevision: main`: which branch it follows.
+- `path: main`: which folder inside that branch it renders.
+- `destination.server`: the Kubernetes cluster it deploys to.
+- `destination.namespace`: the fallback namespace for namespaced manifests
+  without their own namespace. All 35 workload resources here explicitly use
+  `namespace: services`, so they remain in `services`.
+- `automated`: enables automatic synchronization under the current configuration.
+- `prune: true`: permits deletion of previously managed resources missing from
+  the new desired output.
+- `selfHeal: true`: permits Argo to correct live changes that differ from Git.
+
+Argo CD is not simply running `kubectl apply -f /main`. It fetches the Git
+revision, renders desired manifests, compares them with the cluster, and syncs.
+With a `kustomization.yaml` in the source directory it can detect Kustomize.
+The branch and folder can remain unchanged.
+
+An explicitly configured `spec.source.directory` can force Directory mode and
+prevent that detection. The checked-in Application has no such block, but check
+the live object. Also check that Argo's `kustomize.enable` setting is not false.
+See [tool detection](https://argo-cd.readthedocs.io/en/stable/user-guide/tool_detection/),
+[Kustomize support](https://argo-cd.readthedocs.io/en/stable/user-guide/kustomize/),
+and [automated synchronization](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/).
+
+## 3. Tools and the correct working directory
+
+Open PowerShell or the VS Code terminal. On this machine, paste:
+
+```powershell
+Set-Location D:\VSCode\infra-services
+Get-Location
+git status --short
+kubectl version --client
+```
+
+If using another computer, replace the directory with your clone's location.
+The expected working directory for the remaining examples is the repository
+root, one level above `main/`. Review any existing Git changes first.
+
+`kubectl` includes Kustomize. You do not need a separate Kustomize installation
+for these commands. The local guide check used kubectl v1.34.1 / Kustomize v5.7.1.
+If kubectl is missing, follow the official
+[Windows installation instructions](https://kubernetes.io/docs/tasks/tools/install-kubectl-windows/).
+Use a kubectl version compatible with your cluster.
+
+Cluster commands require a kubeconfig from your cluster setup or administrator,
+commonly at `$HOME\.kube\config`. Argo's cluster access does not automatically
+give your laptop access. Do not commit this configuration or its credentials.
+
+```powershell
+kubectl config get-contexts
+kubectl config current-context
+kubectl cluster-info
+```
+
+A context selects a cluster and credentials. Confirm the intended cluster is
+selected; Docker Desktop's local cluster may be a different one. To switch, use
+`kubectl config use-context YOUR_CONTEXT_NAME`, replacing the last argument
+with the exact intended name from `get-contexts`.
+
+## 4. Check the live Application and prerequisites
+
+Run these read-only commands with the intended cluster context:
+
+```powershell
+kubectl -n argocd get application infra-services -o yaml
+kubectl -n argocd get configmap argocd-cm -o jsonpath='{.data.kustomize\.enable}'
+kubectl get namespace services
+kubectl -n services get deployments,services,pvc
+kubectl get storageclass
+kubectl -n services get secret car-tracker-auth devops-site-auth expense-tracker-auth hesk-db-secret
+kubectl -n services get ingress games-ingress
+kubectl -n services get secret devopsplamen-work-tls
+```
+
+What each check establishes:
+
+1. The live Application must have the intended repository, branch and folder.
+   Look for unexpected source overrides, plugins or multiple sources. Existing
+   `source.kustomize.images`, patches, replica overrides or prefixes can alter
+   the result beyond what your local resource list specifies.
+2. If `source.directory` exists, resolve it through the Application's authoritative
+   configuration during a controlled migration. Do not configure both Directory
+   and Kustomize source options. The repository file currently relies on detection.
+3. If the ConfigMap query prints `false`, ask the Argo administrator to enable
+   Kustomize before proceeding. Empty output means the key is absent; it does
+   not mean Kustomize was explicitly disabled. Check rendering in Argo afterward.
+4. All five existing PVCs should be Bound. The two HESK claims explicitly need
+   `local-path`; tracker claims omit storageClassName and use the cluster default
+   when dynamically provisioned. Existing claims may have their own recorded class.
+5. The four application Secrets and the TLS Secret are dependencies outside the
+   resource list. Listing them shows metadata, not secret contents.
+
+The namespace definition is in `infra/namespaces.yml`. On a NEW cluster, its owner
+can review it and run `kubectl apply -f .\infra\namespaces.yml`. Do not move it
+into the workload resource list merely to resolve an access or namespace error.
+
+Get missing application Secret values from the existing deployment setup,
+password manager or service owner. Authentication settings come from each app's
+existing auth setup, not Kustomize. MariaDB's `hesk-db-secret` must contain
+`DB_NAME`, `DB_USER`, `DB_PASSWORD` and `MARIADB_ROOT_PASSWORD`. Do not invent new
+credentials for an existing database. Never commit real passwords or tokens.
+
+These are live checks for the person following this guide. Writing/restoring
+this document did not inspect or modify the production cluster.
+
+## 5. Initial migration: pause automatic synchronization
+
+If the migration has already been completed and verified, skip this initial
+migration stage. For a first migration, pause automatic sync before publishing
+the change so you can inspect the output before pruning acts on it.
+
+In the Argo CD interface, open `infra-services`, open Application details, and
+disable automatic sync temporarily. Wording varies by version. Do not delete
+the Application. Wait for any running sync to finish, then inspect:
+
+```powershell
+kubectl -n argocd get application infra-services -o yaml
+```
+
+Confirm that automation is disabled in the LIVE object. A local file edit does
+not pause the controller. If an ApplicationSet or another Application owns it,
+make the temporary change through that owner so it is not immediately reverted.
+
+Know how the application data and database volumes are backed up. Exporting
+Kubernetes YAML does not back up the files or database stored on a volume.
+
+## 6. The resource list: what to paste and where
+
+File: `D:\VSCode\infra-services\main\kustomization.yaml`.
+
+It already exists in this checkout. Inspect it rather than replacing it. If
+recreating it on a checkout where it is missing, right-click `main` in VS Code,
+create `kustomization.yaml` (not `.yaml.txt`), and paste this complete block:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - advanced-tik-tak-toe-deployment.yml
+  - advanced-tik-tak-toe-service.yml
+  - car-tracker-deployment.yml
+  - car-tracker-service.yml
+  - devops-site-deployment.yml
+  - devops-site-service.yml
+  - dino-deployment.yml
+  - dino-service.yml
+  - dog-quiz-deployment.yml
+  - dog-quiz-service.yml
+  - expense-tracker-deployment.yml
+  - expense-tracker-service.yml
+  - flappy-birds-deployment.yml
+  - flappy-birds-service.yml
+  - hangman-deployment.yml
+  - hangman-service.yml
+  - hesk-db-deployment.yml
+  - hesk-db-pvc.yml
+  - hesk-db-service.yml
+  - hesk-deployment.yml
+  - hesk-pvc.yml
+  - hesk-service.yml
+  - multi-ttt-deployment.yml
+  - multi-ttt-service.yml
+  - penny-tracker-deployment.yml
+  - penny-tracker-service.yml
+  - tik-tak-toe-deployment.yml
+  - tik-tak-toe-service.yml
+  - wach-a-mole-deployment.yml
+  - wach-a-mole-service.yml
+  - wordle-deployment.yml
+  - wordle-service.yml
+```
+
+- `apiVersion` specifies the Kustomize configuration format.
+- `kind` identifies the file as build instructions.
+- `resources` is the list of files to include, relative to this kustomization.
+- Each entry includes ALL YAML documents in that file. Car, Expense and Penny
+  have a PVC and Deployment separated by `---` in their deployment files.
+  Listing each file once includes both objects.
+
+These names come from your repository files. Preserve the existing spellings,
+including `wach-a-mole` and `advanced-tik-tak-toe`.
+
+The unchanged-output migration needs no prefixes, namespace transformer, labels,
+patches or image overrides. Do not list this guide or the kustomization itself.
+Do not include `../infra`, `../argocd`, `../monitoring`, or `../headlamp` as part
+of this first migration; those folders have separate ownership and scope.
+
+## 7. Build first, then validate and compare
+
+From the repository root:
+
+```powershell
+kubectl kustomize .\main
+```
+
+This renders YAML locally. It does not apply resources or require a cluster
+connection. Expected output: 35 objects, comprising 15 Deployments, 15 Services
+and 5 PVCs, all in `services`. Formatting and ordering may differ from the input.
+The parsed resource contents should be unchanged by this resource-list-only build.
+
+Optionally save a preview OUTSIDE the watched folder:
+
+```powershell
+kubectl kustomize .\main | Set-Content -Encoding utf8 "$env:TEMP\infra-services-rendered.yaml"
+```
+
+Open that temporary file in an editor. Do not commit generated output into
+`main/`; duplicated generated resources cause confusion or duplicate identities.
+
+With the intended cluster context selected, run:
+
+```powershell
+kubectl apply --dry-run=server -k .\main
+kubectl diff -k .\main
+```
+
+The server dry run validates the proposed resources without persisting them.
+The diff compares the local output with live objects. It normally exits 0 when
+there are no differences, 1 when differences exist, and greater than 1 on error.
+Review every difference; live drift and admission-generated fields can appear.
+
+Stop if names or namespaces change, selectors unexpectedly change, resources
+disappear, or persistent claims would be replaced. A server dry run cannot prove
+images exist, Secrets contain the right values, storage mounts successfully, or
+the application works. Those are separate checks.
+
+For manual deployments, the Kustomize apply command is:
+
+```powershell
+kubectl apply -k .\main
+```
+
+`-k` means render this directory using Kustomize. `-f` means read ordinary
+Kubernetes resource files. After adoption, do not use `kubectl apply -f .\main`
+or apply `main/kustomization.yaml` directly. Kustomization is build configuration,
+not a workload resource for the API server. Normally let Argo synchronize rather
+than manually applying the same desired state.
+
+See the [kubectl apply reference](https://kubernetes.io/docs/reference/generated/kubectl/kubectl-commands#apply).
+
+## 8. Publish the change and review it in Argo
+
+For a first migration where the new file has not been committed, run from the
+repository root after reviewing local validation:
+
+```powershell
+git diff --check
+git status --short
+git add main/kustomization.yaml
+git diff --cached
+git commit -m "Adopt Kustomize for existing main resources"
+git push origin main
+```
+
+Skip the add/commit if the migration file is already committed, as it is in this
+checkout. Do not create another migration commit just to repeat these commands.
+Push directly only if you intentionally work on `main` and repository policy
+allows it. Otherwise push your feature branch and merge through your normal
+pull-request process. Argo watching `main` will not deploy a feature-branch push.
+
+Keep automatic sync paused during the first review. In Argo, refresh the
+`infra-services` Application; use Hard Refresh if necessary. Confirm the new
+revision renders successfully and inspect the resource tree and diff.
+
+Expect the same 35 resource identities, without unexplained deletions or
+replacement PVCs. Investigate any additional live managed objects missing from
+this checkout before approving pruning. Argo tracking annotations can appear in
+its generated view. An unchanged Pod template should not require a new rollout
+merely because the renderer changed.
+
+If you need to change forced `source.directory` settings, update the authoritative
+Application configuration and the live object during this controlled stage.
+The Application definition is under `argocd/`, outside its own `path: main`.
+Pushing an edit there alone does not make this Application update itself.
+
+After inspecting the COMPLETE existing Application file, this applies its settings:
+
+```powershell
+kubectl apply -f .\argocd\argocd-application.yml
+```
+
+That file enables automated sync, pruning and self-healing. Apply it only when
+you have validated the desired output and are ready for automation to resume.
+Do not apply the entire `argocd/` folder just to update this Application.
+If it has another owner, update it through that owner instead.
+
+Perform the reviewed sync and confirm the intended automatic sync/prune/self-heal
+settings are restored in the live Application. Do not leave automation paused
+accidentally, and do not enable pruning while unexpected removals remain.
+
+## 9. Verify the live workloads after synchronization
+
+```powershell
+kubectl -n argocd get application infra-services
+kubectl -n services get deployments,services,pvc
+kubectl -n services get pods -o wide
+kubectl -n services get endpointslices
+kubectl -n services get events --sort-by=.lastTimestamp
+```
+
+Look for Synced/Healthy in Argo, available Deployment replicas, ready Pods,
+Bound PVCs, and Service EndpointSlices with ready endpoints. A Service can exist
+with no healthy backend Pods.
+
+For individual workloads:
+
+```powershell
+kubectl -n services rollout status deployment/penny-tracker --timeout=180s
+kubectl -n services rollout status deployment/car-tracker --timeout=180s
+kubectl -n services rollout status deployment/expense-tracker --timeout=180s
+```
+
+To check all Deployments in PowerShell:
+
+```powershell
+kubectl -n services get deployments -o name | ForEach-Object {
+    kubectl -n services rollout status $_ --timeout=180s
+    if ($LASTEXITCODE -ne 0) { throw "Rollout check failed: $_" }
+}
+```
+
+Open the existing hostnames, check login and core actions, and verify saved data
+is present. Check HESK and its database too. A successful manifest sync alone
+does not prove application functionality or data recovery.
+
+## 10. Everyday changes after Kustomize is enabled
+
+### Update an existing app
+
+Edit its existing Deployment or Service YAML, render, review the cluster diff,
+commit and push through the usual workflow. Argo renders the changed file via
+the resource list. Existing entries do not need to be re-added after every edit.
+
+The app workflow updaters already edit these files in the infrastructure repo:
+
+- Car: `main/car-tracker-deployment.yml`.
+- Penny: `main/penny-tracker-deployment.yml`.
+- Website: `main/devops-site-deployment.yml`.
+
+Their workflows live in `car-tracker/.github/workflows/update-infra.yml`,
+`expense-tracker-v2/.github/workflows/update-infra.yml`, and
+`devops-site/.github/workflows/update-infra.yml` in their respective repositories.
+Keeping the filenames and image lines preserves their update mechanism. Confirm
+the resulting commit reaches the infrastructure repository's watched branch.
+
+### Add an app
+
+1. Create its Deployment and Service YAML files beside the others in `main/`.
+2. Get the exact image repository and published tag from the app's successful
+   image-publishing workflow and registry. Do not guess from the Deployment name;
+   `advanced-tik-tak-toe`, for example, uses a different image repository name.
+3. Use the application's actual listening port. Match the Service selector to
+   the Pod labels, and its targetPort to the correct number or named Pod port.
+4. Define/provision needed storage and obtain Secret values through their owners.
+5. Add both new filenames under `resources` in `main/kustomization.yaml`.
+6. Render, inspect, validate, commit all needed files together, and sync.
+7. For public access, also update the separately managed Ingress, TLS and DNS.
+
+Once Kustomize is enabled, a YAML file placed in the directory but omitted from
+`resources` is ignored. Removing a listed managed resource can cause deletion
+when automatic pruning is enabled.
+
+### Optional patches: a later change
+
+A patch changes a selected resource in the rendered output. For example, append
+this at the SAME indentation level as `resources`, not inside its filename list:
+
+```yaml
+patches:
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: dino
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2
+```
+
+This is an optional real change: Dino would request two Pods. Do not add it to
+an unchanged-output migration. Build and review the diff first. The original
+Deployment can still say one replica while the rendered result says two.
+
+Avoid `images:` overrides until image ownership is intentional. An override can
+pin an image tag even when CI changes the tag inside the Deployment, silently
+defeating the updater. Choose a single authoritative location for tag changes.
+No overlays, Helm charts, remote bases or plugins are required for this setup.
+See the [Kubernetes Kustomize guide](https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/)
+for those later features.
+
+## 11. Inventory and existing behavior to understand
+
+Local snapshot: 32 workload YAML files, rendering 35 objects. All are in
+`services`. There are 15 Deployments with one replica each, 15 ClusterIP Services
+(explicitly or by default), and 5 PVCs. Image tags change through pipelines.
+
+| Deployment and Service | Main container image | Service -> Pod port | PVC |
+| --- | --- | --- | --- |
+| advanced-tik-tak-toe | plamencode/three-piece-tik-tak-toe:2 | 80 -> 80 | None |
+| car-tracker | plamencode/car-tracker:5 | 80 -> http (3000) | car-tracker-data |
+| devops-site | plamencode/devops-site:17 | 80 -> 8080 | None |
+| dino | plamencode/dino-game:3 | 80 -> 80 | None |
+| dog-quiz | plamencode/dog-quiz:3 | 80 -> 80 | None |
+| expense-tracker | plamencode/expense-tracker:11 | 80 -> 3000 | expense-tracker-data |
+| flappy-birds | plamencode/flappy-birds-clone:3 | 80 -> 80 | None |
+| hangman | plamencode/hangman:5 | 80 -> 80 | None |
+| hesk | docker.io/library/hesk-local:3.7.11 | 80 -> http (80) | hesk-data |
+| hesk-db | mariadb:11.4 | 3306 -> mysql (3306) | hesk-db-data |
+| multi-ttt | plamencode/multi-ttt:3 | 80 -> 3000 | None |
+| penny-tracker | plamencode/penny-tracker:4 | 80 -> 3000 | penny-tracker-data |
+| tik-tak-toe | plamencode/tik-tak-toe:3 | 80 -> 80 | None |
+| wach-a-mole | plamencode/wach-a-mole:3 | 80 -> 80 | None |
+| wordle | plamencode/wordle-clone:4 | 80 -> 80 | None |
+
+The original audit checked every Service selector against its Deployment's Pod
+labels, Deployment selectors against Pod labels, numeric/named target ports,
+PVC references and ingress backend ports. No mismatch was found in that audit.
+The restored guide's resource list is also checked against the current checkout.
+
+### Storage
+
+- `car-tracker-data`, `expense-tracker-data`, `penny-tracker-data`: 1Gi each,
+  ReadWriteOnce, storageClassName omitted.
+- `hesk-data`, `hesk-db-data`: 2Gi each, ReadWriteOnce, `local-path` class.
+
+Keep the same claim names, namespaces and mount paths. A claim's YAML does not
+contain its application data. Car and Penny use different claims. Penny's
+database path `/data/expense-tracker.db` resembles Expense Tracker's path, but
+the different mounted claims keep their data separate.
+
+### Images and rollout behavior
+
+- HESK's init and main containers use `imagePullPolicy: Never`. The exact image
+  must be present in the Kubernetes runtime on the scheduled node. A local
+  Docker Desktop image does not automatically exist on remote nodes. Use the
+  established HESK build/import procedure.
+- Car, Penny, HESK and MariaDB use Recreate. Image updates can include downtime.
+- Expense Tracker uses the default RollingUpdate strategy despite persistent
+  SQLite storage. An image/Pod-template change can overlap Pods and create
+  storage access issues depending on placement and storage behavior.
+  ReadWriteOnce does not mean only one Pod can ever mount it. Review this
+  separately before future rollouts rather than mixing a strategy change into
+  the initial renderer migration.
+- Car/Penny have HTTP `/api/health` probes; multiplayer has `/ready` and `/health`;
+  HESK/MariaDB have TCP probes. Several other apps omit readiness/liveness probes
+  or resource limits. Kustomize preserves those existing choices.
+- Preserve Car/Penny securityContext, user/fsGroup and volume settings so existing
+  files remain accessible to their non-root processes.
+
+### External Secrets
+
+- Car references `car-tracker-auth`.
+- Website references `devops-site-auth`.
+- Expense and Penny reference `expense-tracker-auth`.
+- MariaDB references four keys in `hesk-db-secret`.
+
+These are not defined by the resource list. They must already exist in `services`
+with valid values; Kustomize does not copy them from another namespace.
+
+### Ingress and other folders
+
+`infra/ingress.yml` has 14 public routes and matching TLS host entries under
+`devopsplamen.work`; MariaDB has no public route. The non-obvious mappings are
+`flappy-bird` -> `flappy-birds`, `site` -> `devops-site`, and `support` -> `hesk`.
+Other hostname prefixes match the corresponding Services, including Car/Penny.
+The Ingress uses Traefik and the `devopsplamen-work-tls` Secret. DNS, a running
+ingress controller and certificate coverage must also be verified live.
+
+`path: main` does not include `infra/`, `argocd/`, or `headlamp/`. Monitoring has
+its own Application watching `monitoring/`. Keep these ownership boundaries.
+The combined local app in `D:\VSCode\Tracker-app` has no Deployment/Service here;
+adopting Kustomize does not deploy that application.
+
+## 12. Troubleshooting and rollback
+
+| Symptom | Check |
+| --- | --- |
+| Argo treats Kustomization as a missing Kubernetes type | Forced Directory mode or disabled Kustomize detection. |
+| `kubectl apply -f main` fails | Use `kubectl apply -k main`. |
+| A new YAML file is ignored | Add it under resources; verify the branch/path/revision Argo sees. |
+| Duplicate resource ID | Included twice, or a generated duplicate was committed. Multi-document files need only one entry. |
+| Parse/accumulation error | Indentation, filenames, relative paths, non-resource files in the list. |
+| Argo ComparisonError | Source type, enable/version settings, live overrides and render output. |
+| Service has no ready endpoints | Pod labels, Service selector, readiness and application port. |
+| CreateContainerConfigError | Missing Secret or required key in services. |
+| PVC Pending or mount errors | StorageClass, events, Bound state, node placement and rollout strategy. |
+| HESK ErrImageNeverPull | Exact image is missing from the scheduled node's Kubernetes runtime. |
+| ImagePullBackOff | Registry image/tag, registry access and required pull credentials. |
+| Unexpected proposed deletion | Pause sync and compare identities/resource-list omissions before allowing pruning. |
+
+Find a Pod's actual name, then replace `YOUR_POD_NAME` in these commands:
+
+```powershell
+kubectl -n services get pods
+kubectl -n services describe pod YOUR_POD_NAME
+kubectl -n services logs YOUR_POD_NAME --all-containers=true --tail=100
+```
+
+For a renderer rollback, pause automatic sync, identify the actual migration
+commit with `git log`, and revert it through the normal Git review process.
+If later commits also changed the resource list, review those dependencies too.
+Remove any explicit Kustomize source configuration when returning to a plain
+directory source. Refresh Argo, inspect the desired resources and diff, and
+restore automation deliberately.
+
+Do not delete the Application, namespace or PVCs, or run `kubectl delete -k main`
+as a rollback. That deletes workloads/storage rather than restoring the previous
+renderer. A Git revert cannot recover data lost from deleting a volume.
+
+## Final checklist
+
+- All 32 workload YAML files are listed once; output contains 35 objects.
+- The live Application uses the correct repository, branch, path and renderer.
+- Names, namespaces, selectors, ports, Secrets and volumes are preserved.
+- Argo's diff contains no unexplained removals or replacements.
+- Storage, application Secrets, HESK node images and ingress prerequisites work.
+- After sync, Pods/endpoints, login and saved data are verified.
+- Automatic sync, pruning and self-healing have the intended live settings.
+
+Restoring this guide does not apply manifests, change the existing kustomization,
+push commits, or perform production validation. Those remain deliberate actions
+for the person following the instructions.
